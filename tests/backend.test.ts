@@ -2609,3 +2609,160 @@ describe('Debug email source', () => {
 		});
 	}
 });
+
+describe('Blocked senders', () => {
+	function inboxMessage(uid: number, fromAddress: string) {
+		return {
+			id: `account-alice:INBOX:1:${uid}`,
+			accountId: 'account-alice',
+			folder: 'inbox',
+			path: 'INBOX',
+			uid,
+			uidValidity: '1',
+			from: fromAddress,
+			fromAddress,
+			to: 'alice@example.com',
+			subject: `Message ${uid}`,
+			text: '',
+			date: new Date().toISOString(),
+			read: false,
+			starred: false,
+			messageId: `<${uid}@example.com>`,
+			attachments: []
+		};
+	}
+
+	test('addresses and domains match their senders without catching lookalike domains', async () => {
+		const { isBlockedSender, blockedSender } = await import('../src/lib/server/blocked-senders');
+		const senders = new Set(['spam@example.com', 'ads.test']);
+		expect(isBlockedSender(senders, 'Spam@Example.com')).toBe(true);
+		expect(isBlockedSender(senders, 'friend@example.com')).toBe(false);
+		expect(isBlockedSender(senders, 'promo@ads.test')).toBe(true);
+		expect(isBlockedSender(senders, 'promo@mail.ads.test')).toBe(true);
+		expect(isBlockedSender(senders, 'promo@goodads.test')).toBe(false);
+		expect(isBlockedSender(senders, '')).toBe(false);
+		expect(blockedSender(' @Ads.Test ')).toBe('ads.test');
+		expect(() => blockedSender('not a sender')).toThrow();
+		expect(() => blockedSender('localhost')).toThrow();
+	});
+
+	test('the list syncs per user and blocking trashes cached inbox mail from that sender', async () => {
+		for (const [uid, address] of [
+			[7, 'spam@example.com'],
+			[8, 'friend@example.com']
+		] as const) {
+			const message = inboxMessage(uid, address);
+			db.query('INSERT INTO messages VALUES (?,?,?,?)').run(
+				message.id,
+				'alice',
+				'account-alice',
+				JSON.stringify(message)
+			);
+		}
+		expect((await POST(event('blocked-senders', 'POST', { sender: 'nope' }))).status).toBe(400);
+		const response = await POST(event('blocked-senders', 'POST', { sender: ' Spam@Example.com ' }));
+		expect(response.status).toBe(200);
+		const body = await response.json();
+		expect(body.blockedSenders).toEqual(['spam@example.com']);
+		const folders = Object.fromEntries(
+			body.messages.map((message: { uid: number; folder: string }) => [message.uid, message.folder])
+		);
+		expect(folders).toEqual({ 7: 'trash', 8: 'inbox' });
+		expect(snapshot('bob').blockedSenders).toEqual([]);
+		const { processPendingMoves } = await import('../src/lib/server/mail');
+		await processPendingMoves('alice').catch(() => {});
+		const removed = await DELETE(
+			event('blocked-senders', 'DELETE', { sender: 'spam@example.com' })
+		);
+		expect((await removed.json()).blockedSenders).toEqual([]);
+	});
+
+	async function inboxFixture(move: () => Promise<unknown>) {
+		const { syncInbox } = await import('../src/lib/server/mail');
+		const { ImapFlow } = await import('imapflow');
+		const client = new ImapFlow({ host: 'unused.example', logger: false });
+		client.mailbox = { exists: 2, uidValidity: 1n } as never;
+		const header = (uid: number, address: string) => ({
+			uid,
+			size: 100,
+			flags: new Set<string>(),
+			envelope: {
+				from: [{ name: address, address }],
+				to: [{ address: 'alice@example.com' }],
+				subject: `Message ${uid}`,
+				messageId: `<${uid}@example.com>`,
+				date: new Date('2026-12-01T10:00:00Z')
+			}
+		});
+		const headers = [header(7, 'friend@example.com'), header(8, 'promo@mail.ads.test')];
+		const flagged: unknown[] = [];
+		const mocks = [
+			spyOn(client, 'getMailboxLock').mockResolvedValue({ release() {} } as never),
+			spyOn(client, 'fetchAll').mockImplementation(async () => headers as never),
+			spyOn(client, 'list').mockResolvedValue([{ path: 'Bin', specialUse: '\\Trash' }] as never),
+			spyOn(client, 'messageFlagsAdd').mockImplementation(async (range) => {
+				flagged.push(range);
+				return true;
+			}),
+			spyOn(client, 'messageMove').mockImplementation(move as never)
+		];
+		db.query('INSERT INTO blocked_senders VALUES (?,?,?)').run('alice', 'ads.test', Date.now());
+		return {
+			flagged,
+			sync: () => syncInbox('alice', 'account-alice', client),
+			restore: () => mocks.forEach((mock) => mock.mockRestore())
+		};
+	}
+
+	test('new inbox mail from a blocked sender is read and moved to Trash before it is stored', async () => {
+		const state = await inboxFixture(async () => ({
+			path: 'INBOX',
+			destination: 'Bin',
+			uidValidity: 5n,
+			uidMap: new Map([[8, 30]])
+		}));
+		try {
+			await state.sync();
+			const messages = snapshot('alice').messages;
+			expect(messages.filter((message) => message.folder === 'inbox').map((x) => x.uid)).toEqual([
+				7
+			]);
+			const trashed = messages.find((message) => message.folder === 'trash')!;
+			expect(trashed).toMatchObject({ uid: 30, path: 'Bin', uidValidity: '5', read: true });
+			expect(state.flagged).toEqual([[8]]);
+		} finally {
+			state.restore();
+		}
+	});
+
+	test('a failed provider move keeps blocked mail in the inbox instead of losing it', async () => {
+		const state = await inboxFixture(async () => {
+			throw new Error('Provider unavailable');
+		});
+		try {
+			await state.sync();
+			expect(
+				snapshot('alice')
+					.messages.filter((message) => message.folder === 'inbox')
+					.map((message) => message.uid)
+					.sort()
+			).toEqual([7, 8]);
+		} finally {
+			state.restore();
+		}
+	});
+
+	test('mail the user moved back into the inbox stays there', async () => {
+		const state = await inboxFixture(async () => {
+			throw new Error('Must not move user-restored mail');
+		});
+		db.query('INSERT INTO push_silent_arrivals VALUES (?,?)').run('account-alice', 'uid:1:8');
+		try {
+			await state.sync();
+			expect(snapshot('alice').messages.some((message) => message.uid === 8)).toBe(true);
+			expect(state.flagged).toEqual([]);
+		} finally {
+			state.restore();
+		}
+	});
+});

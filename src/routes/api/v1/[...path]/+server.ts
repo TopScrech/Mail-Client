@@ -47,6 +47,7 @@ import {
 } from '$lib/server/mail';
 import type { Draft, Folder } from '$lib/types';
 import { hash } from '$lib/server/crypto';
+import { blockSender, blockedInboxMessages, unblockSender } from '$lib/server/blocked-senders';
 import { closeSessionStreams, eventStream } from '$lib/server/event-stream';
 async function body(event: RequestEvent) {
 	try {
@@ -350,6 +351,26 @@ async function dispatch(event: RequestEvent): Promise<Response> {
 			const errors = await updateMessageFlags(uid, ids, change);
 			return json({ ok: !errors.length, ...snapshot(uid), errors });
 		});
+	}
+	if (path === 'blocked-senders' && method === 'POST') {
+		limit(`blocked-senders:${uid}`, 60);
+		const sender = blockSender(uid, (await body(event)).sender);
+		// Mail already in the inbox follows the block, so the sender disappears everywhere at once
+		const existing = blockedInboxMessages(uid, sender);
+		if (existing.length) {
+			queueMessageMoves(
+				uid,
+				existing.map((message) => message.id),
+				{ folder: 'trash', read: true }
+			);
+			void processPendingMoves(uid).catch(() => {});
+		}
+		return json({ ok: true, ...snapshot(uid) });
+	}
+	if (path === 'blocked-senders' && method === 'DELETE') {
+		limit(`blocked-senders:${uid}`, 60);
+		unblockSender(uid, (await body(event)).sender);
+		return json({ ok: true, ...snapshot(uid) });
 	}
 	if (path === 'messages/source' && method === 'GET') {
 		limit(`message-source:${uid}`, 30);

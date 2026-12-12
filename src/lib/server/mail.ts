@@ -1,4 +1,5 @@
-import { queueInboxPushes, silenceMovedInboxMessage } from './push';
+import { isUserMovedInboxArrival, queueInboxPushes, silenceMovedInboxMessage } from './push';
+import { blockedSenders, isBlockedSender } from './blocked-senders';
 import { providerBimiLogo } from './bimi';
 import { ImapFlow, type FetchMessageObject } from 'imapflow';
 import nodemailer from 'nodemailer';
@@ -361,6 +362,10 @@ async function syncFolder(
 			}
 			messages.push(message);
 		}
+		const blocked =
+			folder === 'inbox'
+				? await trashBlockedArrivals(userId, client, messages, cached)
+				: { kept: messages, trashed: [] };
 		db.transaction(() => {
 			const oldRows = all<{ id: string; data: string }>(
 				folder === 'inbox'
@@ -370,14 +375,14 @@ async function syncFolder(
 				userId,
 				folder === 'inbox' ? 'inbox' : path
 			);
-			const ids = new Set(messages.map((message) => message.id));
+			const ids = new Set(blocked.kept.map((message) => message.id));
 			let dirty = false;
 			for (const old of oldRows)
 				if (!ids.has(old.id)) {
 					db.query('DELETE FROM messages WHERE id=? AND user_id=?').run(old.id, userId);
 					dirty = true;
 				}
-			for (const message of messages) {
+			for (const message of blocked.kept) {
 				const current = one<{ data: string }>(
 					'SELECT data FROM messages WHERE id=? AND user_id=?',
 					message.id,
@@ -402,13 +407,68 @@ async function syncFolder(
 						'INSERT OR IGNORE INTO body_jobs (message_id,user_id,account_id,size) VALUES (?,?,?,?)'
 					).run(message.id, userId, id, newHeaders.get(message.uid)?.size || 0);
 			}
-			if (folder === 'inbox') queueInboxPushes(userId, id, uidValidity, messages);
+			// Trashed arrivals show in Trash right away instead of waiting for its next sync
+			for (const message of blocked.trashed) {
+				db.query(
+					'INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data'
+				).run(message.id, userId, id, JSON.stringify(message));
+				db.query(
+					'INSERT OR IGNORE INTO body_jobs (message_id,user_id,account_id,size) VALUES (?,?,?,?)'
+				).run(message.id, userId, id, newHeaders.get(message.uid)?.size || 0);
+				dirty = true;
+			}
+			if (folder === 'inbox') queueInboxPushes(userId, id, uidValidity, blocked.kept);
 			if (dirty) bump(userId);
 		})();
 		// Store the starting watermark, never a later value that could skip an in-flight change
 		states.set(path, { uidValidity, modseq: highestAtStart });
 	} finally {
 		lock.release();
+	}
+}
+
+/**
+ * New inbox arrivals from blocked senders move to Trash on the provider before they are cached or announced
+ * A failed move keeps them in the inbox, so mail is never lost to a provider error
+ */
+async function trashBlockedArrivals(
+	userId: string,
+	client: ImapFlow,
+	messages: Message[],
+	cached: Map<number, Message>
+): Promise<{ kept: Message[]; trashed: Message[] }> {
+	const senders = new Set(blockedSenders(userId));
+	const blocked = messages.filter(
+		(message) =>
+			!cached.has(message.uid) &&
+			isBlockedSender(senders, message.fromAddress) &&
+			!isUserMovedInboxArrival(message)
+	);
+	if (!blocked.length) return { kept: messages, trashed: [] };
+	try {
+		const target = await destination(client, 'trash');
+		const uids = blocked.map((message) => message.uid);
+		await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+		const result = await client.messageMove(uids, target, { uid: true });
+		if (!result) return { kept: messages, trashed: [] };
+		const ids = new Set(blocked.map((message) => message.id));
+		const trashed = blocked.flatMap((message) => {
+			const uid = result.uidMap?.get(message.uid);
+			return uid && result.uidValidity
+				? [
+						movedMessage(
+							message,
+							{ folder: 'trash', read: true },
+							target,
+							uid,
+							result.uidValidity.toString()
+						)
+					]
+				: [];
+		});
+		return { kept: messages.filter((message) => !ids.has(message.id)), trashed };
+	} catch {
+		return { kept: messages, trashed: [] };
 	}
 }
 

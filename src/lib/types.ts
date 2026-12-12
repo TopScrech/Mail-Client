@@ -67,6 +67,8 @@ export interface Snapshot {
 	accounts: MailAccount[];
 	messages: Message[];
 	drafts: Draft[];
+	/** Older servers omit it — the web client does not manage blocks yet */
+	blockedSenders?: string[];
 }
 export interface Profile {
 	id: string;

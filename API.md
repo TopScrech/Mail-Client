@@ -70,7 +70,7 @@ Linking never merges accounts, creates a workspace, changes mail data, or replac
 | DELETE | `/drafts/:id`                          | Removes an owned draft                                                                                                                |
 | POST   | `/send`                                | Multipart: `draft` as JSON, `requestId` as a UUID, and optional repeated `files` fields                                               |
 
-`Snapshot` contains `revision`, `accounts`, `messages`, and `drafts` — the canonical TypeScript wire shapes are in `src/lib/types.ts`
+`Snapshot` contains `revision`, `accounts`, `messages`, `drafts`, and `blockedSenders` — the canonical TypeScript wire shapes are in `src/lib/types.ts`
 
 Mailbox sync publishes metadata and queues body downloads separately — a message may initially omit `html` while content is pending, and a later revision supplies its body and attachments — `html: null` marks a loaded plain-text message
 
@@ -111,6 +111,23 @@ Up to 6 streams may share one session — slow consumers are disconnected instea
 The server watches each connected inbox using IMAP IDLE and reconciles all supported folders every 10 minutes, independently of browser activity — authentication failures pause listeners until the account is reconnected
 
 Message identifiers include the account, folder path, UIDVALIDITY, and UID — treat them as opaque strings and URI-encode them where needed
+
+## Blocked senders
+
+| Method | Path               | Body                                                          |
+| ------ | ------------------ | ------------------------------------------------------------- |
+| POST   | `/blocked-senders` | `{ sender }` — an email address or a domain, case-insensitive |
+| DELETE | `/blocked-senders` | `{ sender }`                                                  |
+
+Both return `{ ok: true, ...Snapshot }` — `blockedSenders` lists the user's entries in alphabetical order and applies to every connected account, up to 1000 entries
+
+A domain entry also covers its subdomains, so `example.com` blocks `news@mail.example.com` but not `news@myexample.com`
+
+Inbox sync moves new arrivals from a blocked sender to the provider's Trash and marks them read before they are cached, so they never appear in the inbox or trigger a push notification
+
+Blocking also queues cached inbox mail from that sender for Trash like a regular move — unblocking leaves trashed mail where it is
+
+A message the user moves back into the inbox stays there, and a failed provider move keeps the message in the inbox instead of dropping it
 
 ## Draft conflicts
 

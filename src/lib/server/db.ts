@@ -30,6 +30,7 @@ CREATE INDEX IF NOT EXISTS body_jobs_account ON body_jobs(account_id, next_attem
 CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rate_limits (id TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, state TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS blocked_senders (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, sender TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(user_id,sender));
 `);
 allowUnlinkedAppleAccounts(db);
 export interface User {
@@ -65,7 +66,11 @@ export function snapshot(userId: string): Snapshot {
 		}),
 		drafts: all<{ data: string }>('SELECT data FROM drafts WHERE user_id=?', userId).map((x) =>
 			JSON.parse(x.data)
-		)
+		),
+		blockedSenders: all<{ sender: string }>(
+			'SELECT sender FROM blocked_senders WHERE user_id=? ORDER BY sender',
+			userId
+		).map((x) => x.sender)
 	}))();
 }
 export function challenge(id: string, kind: string, data: unknown) {

@@ -76,6 +76,16 @@ export function silenceMovedInboxMessage(original: Message, moved?: Message) {
 	);
 }
 
+/** True for a message the user moved into the inbox themselves, before its marker is consumed */
+export function isUserMovedInboxArrival(message: Message) {
+	return !!one(
+		'SELECT identity FROM push_silent_arrivals WHERE account_id=? AND identity IN (?,?)',
+		message.accountId,
+		inboxUIDIdentity(message),
+		inboxMessageIdentity(message)
+	);
+}
+
 // Called inside the mailbox transaction so the watermark and jobs commit together
 export function queueInboxPushes(
 	userId: string,
