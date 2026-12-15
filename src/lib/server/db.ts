@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { ApiError } from './config';
 import type { Snapshot } from '$lib/types';
 import { changed } from './events';
-import { allowUnlinkedAppleAccounts } from './migrations';
+import { allowUnlinkedAppleAccounts, recheckLocatedBimi } from './migrations';
 const path = process.env.DATABASE_PATH || './data/mail-otter.sqlite';
 if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 export const db = new Database(path, { create: true });
@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REF
 CREATE TABLE IF NOT EXISTS blocked_senders (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, sender TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(user_id,sender));
 `);
 allowUnlinkedAppleAccounts(db);
+recheckLocatedBimi(db);
 export interface User {
 	id: string;
 	apple_sub: string | null;

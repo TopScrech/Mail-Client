@@ -78,11 +78,13 @@ Messages may include `bimiLogo`, a base64-encoded 192 × 192 PNG from trusted re
 
 BIMI checks run during metadata sync, including a one-time header backfill for cached messages — the result belongs to the individual message and is never inherited from another message with the same sender
 
-The initial adapter recognizes exact authentication service IDs for Gmail (`mx.google.com`), iCloud (`bimi.icloud.com` and `dmarc.icloud.com`), and Fastmail (`messagingengine.com`), only through their matching IMAP hosts — acceptance requires unique provider results, `dmarc=pass` for the displayed From domain, `bimi=pass`, `policy.authority=pass`, an exact-domain BIMI assertion, and an embedded `BIMI-Indicator` matching `policy.indicator-hash`
+The initial adapter recognizes exact authentication service IDs for Gmail (`mx.google.com`), iCloud (`bimi.icloud.com` and `dmarc.icloud.com`), and Fastmail (`messagingengine.com`), only through their matching IMAP hosts — acceptance requires unique provider results, `dmarc=pass` for the displayed From domain, `bimi=pass`, `policy.authority=pass`, an exact-domain BIMI assertion, and artwork matching the provider's hash — either an embedded `BIMI-Indicator` matching `policy.indicator-hash`, or for iCloud, which only sends `BIMI-Location`, the SVG at its `l=` URL matching `X-BIMI-Indicator-Hash`
 
 This uses the receiving provider's RFC 8601 trust boundary and relies on that provider removing forged results bearing its own authentication service ID — imported or client-appended messages are not independently authenticated by this implementation
 
-Providers and messages without that complete evidence fall back normally — URL-only logos, organizational-domain fallback, standalone certificate verification, and Apple's proprietary Branded Mail are outside this first version — no arbitrary logo URLs are fetched by the server
+iCloud artwork is downloaded only over HTTPS on the default port from a DNS host name, without redirects, capped at 64 KB, and cached by URL and hash — the provider hash pins the exact SVG it validated, so the sender cannot swap the artwork, and empty iCloud results cached before this change are rechecked once
+
+Providers and messages without that complete evidence fall back normally — organizational-domain fallback, standalone certificate verification, and Apple's proprietary Branded Mail are outside this version — no logo URLs are fetched without a matching provider hash
 
 The native client's avatar order is BIMI → Gravatar → business website icon → initials — Gravatar requests use the SHA-256 hash of the trimmed, lowercase sender address and `d=404`, so a missing Gravatar continues to the website fallback
 

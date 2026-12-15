@@ -18,3 +18,21 @@ export function allowUnlinkedAppleAccounts(db: Database) {
 		db.exec('PRAGMA foreign_keys=ON');
 	}
 }
+
+function once(db: Database, name: string, run: () => void) {
+	db.exec('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)');
+	db.transaction(() => {
+		if (db.query('SELECT 1 FROM applied_migrations WHERE name=?').get(name)) return;
+		run();
+		db.query('INSERT INTO applied_migrations VALUES (?)').run(name);
+	})();
+}
+
+// iCloud BIMI logos arrive as BIMI-Location, so earlier empty results are checked again once
+export function recheckLocatedBimi(db: Database) {
+	once(db, 'recheck-located-bimi', () => {
+		db.exec(`UPDATE messages SET data=json_remove(data,'$.bimiLogo')
+			WHERE json_type(data,'$.bimiLogo')='null'
+			AND account_id IN (SELECT id FROM accounts WHERE lower(json_extract(data,'$.imapHost'))='imap.mail.me.com')`);
+	});
+}
