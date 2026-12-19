@@ -200,10 +200,21 @@ function notificationSender(message: Message): string {
 	return localPart || 'Unknown sender';
 }
 
-export function notificationPayload(message: Message) {
+/** Unread inbox mail across every account of the user, shown as the app icon badge */
+export function unreadInboxCount(userId: string) {
+	return (
+		one<{ count: number }>(
+			`SELECT count(*) count FROM messages m WHERE m.user_id=? AND json_extract(m.data,'$.folder')='inbox' AND NOT json_extract(m.data,'$.read') AND NOT EXISTS (SELECT 1 FROM pending_moves p WHERE p.message_id=m.id)`,
+			userId
+		)?.count ?? 0
+	);
+}
+
+export function notificationPayload(message: Message, badge?: number) {
 	return {
 		aps: {
 			category: 'MAIL_MESSAGE',
+			...(badge === undefined ? {} : { badge }),
 			'mutable-content': 1,
 			alert: {
 				title: notificationSender(message).slice(0, 160),
@@ -223,17 +234,15 @@ export function notificationPayload(message: Message) {
 
 export async function sendPush(job: PushJob): Promise<PushResult> {
 	const auth = await authorization();
-	if (
-		!one(
-			`SELECT d.id FROM push_devices d JOIN sessions s ON s.id=d.session_id JOIN push_jobs j ON j.device_id=d.id WHERE j.id=? AND d.id=? AND s.expires>?`,
-			job.id,
-			job.device_id,
-			Date.now()
-		)
-	)
-		return { status: 200 };
+	const owner = one<{ user_id: string }>(
+		`SELECT s.user_id FROM push_devices d JOIN sessions s ON s.id=d.session_id JOIN push_jobs j ON j.device_id=d.id WHERE j.id=? AND d.id=? AND s.expires>?`,
+		job.id,
+		job.device_id,
+		Date.now()
+	);
+	if (!owner) return { status: 200 };
 	const message: Message = JSON.parse(job.data);
-	const payload = JSON.stringify(notificationPayload(message));
+	const payload = JSON.stringify(notificationPayload(message, unreadInboxCount(owner.user_id)));
 	return new Promise((resolve, reject) => {
 		const client = connect(
 			job.environment === 'production'

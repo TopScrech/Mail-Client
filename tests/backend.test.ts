@@ -2029,6 +2029,31 @@ describe('Push notifications', () => {
 		expect(notificationPayload({ ...mail, from: 'a'.repeat(1000) }).sender.name.length).toBe(160);
 		expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThan(4096);
 	});
+	test('mail alerts badge the app with unread inbox mail across accounts', async () => {
+		const { notificationPayload, unreadInboxCount } = await import('../src/lib/server/push');
+		expect(notificationPayload(message(1)).aps).not.toHaveProperty('badge');
+		expect(notificationPayload(message(1), 0).aps.badge).toBe(0);
+		save(1);
+		save(2);
+		save(3, true);
+		const archived = { ...message(4), folder: 'archive' };
+		db.query('INSERT OR REPLACE INTO messages VALUES (?,?,?,?)').run(
+			archived.id,
+			'alice',
+			'account-alice',
+			JSON.stringify(archived)
+		);
+		expect(unreadInboxCount('alice')).toBe(2);
+		expect(unreadInboxCount('bob')).toBe(0);
+		db.query('INSERT INTO pending_moves VALUES (?,?,?,?,?)').run(
+			'push-2',
+			'alice',
+			'account-alice',
+			'{}',
+			'{}'
+		);
+		expect(unreadInboxCount('alice')).toBe(1);
+	});
 	test('registration requires authentication and validates tokens and environments', async () => {
 		await setup();
 		expect((await PUT(event('push/devices', 'PUT', input, null))).status).toBe(401);
