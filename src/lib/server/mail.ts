@@ -1,4 +1,9 @@
-import { isUserMovedInboxArrival, queueInboxPushes, silenceMovedInboxMessage } from './push';
+import {
+	isUserMovedInboxArrival,
+	queueInboxPushes,
+	queueReadPushes,
+	silenceMovedInboxMessage
+} from './push';
 import { blockedSenders, isBlockedSender } from './blocked-senders';
 import { providerBimiLogo } from './bimi';
 import { ImapFlow, type FetchMessageObject } from 'imapflow';
@@ -400,6 +405,8 @@ async function syncFolder(
 					db.query(
 						'INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data'
 					).run(message.id, userId, id, data);
+					// Covers mail read in another mail app as well
+					if (message.read) queueReadPushes([message.id]);
 					dirty = true;
 				}
 				if (message.html === undefined)
@@ -951,6 +958,7 @@ export async function updateMessage(
 				userId
 			);
 			const current: Message = latest ? JSON.parse(latest.data) : mail;
+			if (change.read) queueReadPushes([id]);
 			if (target && target !== mail.path) {
 				if (change.folder === 'inbox') silenceMovedInboxMessage(mail, moved);
 				db.query('DELETE FROM messages WHERE id=? AND user_id=?').run(id, userId);
@@ -1148,6 +1156,7 @@ export function updateMessageFlags(
 		if (typeof change.read === 'boolean') await flags('\\Seen', change.read);
 		if (typeof change.starred === 'boolean') await flags('\\Flagged', change.starred);
 		db.transaction(() => {
+			if (change.read) queueReadPushes(group.map((mail) => mail.id));
 			for (const mail of cachedMessages(
 				userId,
 				group.map((item) => item.id)

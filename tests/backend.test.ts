@@ -60,6 +60,25 @@ beforeEach(() => {
 		);
 	}
 });
+/** Pretends a device of Alice already shows an alert for this message */
+function alerted(messageId: string) {
+	db.query('INSERT INTO push_devices VALUES (?,?,?,?,?)').run(
+		'alerted-device',
+		'session-alice',
+		'cd'.repeat(32),
+		'development',
+		Date.now()
+	);
+	db.query('INSERT INTO push_alerts (device_id,message_id,sent_at) VALUES (?,?,?)').run(
+		'alerted-device',
+		messageId,
+		Date.now()
+	);
+}
+function readPushQueued(messageId: string) {
+	return !!one('SELECT 1 FROM push_alerts WHERE message_id=? AND read_at IS NOT NULL', messageId);
+}
+
 describe('Authentication boundaries', () => {
 	test('anonymous visitors cannot read sync data or register passkeys', async () => {
 		expect((await GET(event('sync', 'GET', undefined, null))).status).toBe(401);
@@ -1324,12 +1343,14 @@ describe('Permanent deletion from Trash', () => {
 		const { ImapFlow } = await import('imapflow');
 		const add = spyOn(ImapFlow.prototype, 'messageFlagsAdd').mockResolvedValue(true);
 		try {
+			alerted('trashed');
 			const result = await (await bulk({ ids: ['trashed', 'other'], read: true })).json();
 			expect(result.errors).toEqual([]);
 			expect(state.connect).toHaveBeenCalledTimes(1);
 			expect(add).toHaveBeenCalledTimes(1);
 			expect(add).toHaveBeenCalledWith([7, 8], ['\\Seen'], { uid: true });
 			expect(result.messages.every((m: { read: boolean }) => m.read)).toBe(true);
+			expect(readPushQueued('trashed')).toBe(true);
 		} finally {
 			add.mockRestore();
 			state.restore();
@@ -1635,6 +1656,9 @@ describe('Inbox notification latency', () => {
 			await state.syncInbox('alice', 'account-alice', state.client);
 			const logo = snapshot('alice').messages.find((message) => message.uid === 7)!.bimiLogo;
 			expect(logo).toBeString();
+			alerted(old.id);
+			await state.syncInbox('alice', 'account-alice', state.client);
+			expect(readPushQueued(old.id)).toBe(false);
 			state.headers[0].flags.add('\\Seen');
 			const fetches = spyOn(state.client, 'fetchAll').mockImplementation(async (_range, query) => {
 				expect(query?.headers).toBeUndefined();
@@ -1644,6 +1668,7 @@ describe('Inbox notification latency', () => {
 			const updated = snapshot('alice').messages.find((message) => message.uid === 7)!;
 			expect(updated.bimiLogo).toBe(logo);
 			expect(updated.read).toBe(true);
+			expect(readPushQueued(old.id)).toBe(true);
 			fetches.mockRestore();
 		} finally {
 			state.restore();
@@ -1868,6 +1893,7 @@ describe('Inbox notification latency', () => {
 		let mutation: Promise<void> | undefined;
 		try {
 			await until(() => !!releaseBody);
+			alerted(snapshot('alice').messages[0].id);
 			mutation = updateMessage('alice', snapshot('alice').messages[0].id, { read: true });
 			await until(() => !!releaseFlags);
 			releaseBody(rawBody as never);
@@ -1876,6 +1902,7 @@ describe('Inbox notification latency', () => {
 			await mutation;
 			expect(snapshot('alice').messages[0].read).toBe(true);
 			expect(snapshot('alice').messages[0].text).toContain('Downloaded body');
+			expect(readPushQueued(snapshot('alice').messages[0].id)).toBe(true);
 		} finally {
 			releaseBody?.(rawBody as never);
 			releaseFlags?.();
@@ -2018,6 +2045,7 @@ describe('Push notifications', () => {
 		const mail = { ...message(1), fromAddress: 'person@news.apple.com' };
 		const payload = notificationPayload(mail);
 		expect(payload.aps['mutable-content']).toBe(1);
+		expect(payload.aps['content-available']).toBe(1);
 		expect(payload.sender).toEqual({
 			name: 'Sender',
 			address: 'person@news.apple.com',
@@ -2168,6 +2196,75 @@ describe('Push notifications', () => {
 		await deliverPushes(async () => ({ status: 410, reason: 'Unregistered' }));
 		expect(one('SELECT id FROM push_devices')).toBeNull();
 		expect(one('SELECT id FROM push_jobs')).toBeNull();
+	});
+	test('reading alerted mail sends one silent push per device with every read message', async () => {
+		const { queueInboxPushes, queueReadPushes, deliverPushes, readPayload } = await setup();
+		queueInboxPushes('alice', 'account-alice', '1', []);
+		queueInboxPushes('alice', 'account-alice', '1', [save(1), save(2), save(3)]);
+		const sent: string[][] = [];
+		const read = async (_: unknown, ids: string[]) => {
+			sent.push(ids);
+			return { status: 200 };
+		};
+		await deliverPushes(async () => ({ status: 200 }), read);
+		expect(sent).toEqual([]);
+		// Mail that never alerted a device needs no push
+		queueReadPushes(['push-1', 'push-2', 'push-9']);
+		await deliverPushes(async () => ({ status: 200 }), read);
+		await deliverPushes(async () => ({ status: 200 }), read);
+		expect(sent.map((ids) => ids.toSorted())).toEqual([['push-1', 'push-2']]);
+		expect(db.query('SELECT message_id FROM push_alerts').all()).toEqual([
+			{ message_id: 'push-3' }
+		]);
+		expect(readPayload(['push-1'])).toEqual({
+			aps: { 'content-available': 1 },
+			readMessageIds: ['push-1']
+		});
+	});
+	test('mail read while its alert is being sent is still dismissed, with retries', async () => {
+		const { queueInboxPushes, queueReadPushes, deliverPushes } = await setup();
+		queueInboxPushes('alice', 'account-alice', '1', []);
+		queueInboxPushes('alice', 'account-alice', '1', [save(1)]);
+		let sent = 0;
+		await deliverPushes(
+			async () => {
+				queueReadPushes(['push-1']);
+				return { status: 200 };
+			},
+			async () => {
+				sent++;
+				return { status: 503, reason: 'ServiceUnavailable' };
+			}
+		);
+		expect(sent).toBe(1);
+		expect(one<{ attempts: number }>('SELECT attempts FROM push_alerts')?.attempts).toBe(1);
+		db.query('UPDATE push_alerts SET next_attempt=0').run();
+		await deliverPushes(undefined, async () => {
+			sent++;
+			return { status: 200 };
+		});
+		expect(sent).toBe(2);
+		expect(one('SELECT message_id FROM push_alerts')).toBeNull();
+	});
+	test('large batches of read mail stay within the APNs payload limit', async () => {
+		const { queueReadPushes, deliverPushes, readPayload } = await setup();
+		const device = one<{ id: string }>('SELECT id FROM push_devices')!.id;
+		const ids = Array.from({ length: 200 }, () => crypto.randomUUID());
+		for (const id of ids)
+			db.query('INSERT INTO push_alerts (device_id,message_id,sent_at) VALUES (?,?,?)').run(
+				device,
+				id,
+				Date.now()
+			);
+		queueReadPushes(ids);
+		const received: string[] = [];
+		for (let round = 0; round < 5; round++)
+			await deliverPushes(undefined, async (_, batch) => {
+				expect(Buffer.byteLength(JSON.stringify(readPayload(batch)))).toBeLessThanOrEqual(4096);
+				received.push(...batch);
+				return { status: 200 };
+			});
+		expect(received.toSorted()).toEqual(ids.toSorted());
 	});
 	test('expired sessions and messages read before delivery do not receive alerts', async () => {
 		const { queueInboxPushes, deliverPushes } = await setup();

@@ -158,6 +158,12 @@ export function queueInboxPushes(
 	);
 }
 
+/** Asks every device that was alerted about these messages to remove the alert, now that they are read */
+export function queueReadPushes(messageIds: string[]) {
+	const query = db.query('UPDATE push_alerts SET read_at=? WHERE message_id=? AND read_at IS NULL');
+	for (const id of messageIds) query.run(Date.now(), id);
+}
+
 let providerToken: { value: string; expires: number } | undefined;
 async function authorization() {
 	if (providerToken && providerToken.expires > Date.now()) return providerToken.value;
@@ -172,12 +178,15 @@ async function authorization() {
 	return value;
 }
 
-interface PushJob {
-	id: number;
+interface PushDevice {
 	device_id: string;
 	token: string;
 	environment: string;
 	updated_at: number;
+}
+interface PushJob extends PushDevice {
+	id: number;
+	message_id: string;
 	attempts: number;
 	data: string;
 }
@@ -216,6 +225,8 @@ export function notificationPayload(message: Message, badge?: number) {
 			category: 'MAIL_MESSAGE',
 			...(badge === undefined ? {} : { badge }),
 			'mutable-content': 1,
+			// Wakes the app in the background so it can save and index the message
+			'content-available': 1,
 			alert: {
 				title: notificationSender(message).slice(0, 160),
 				body: message.subject.slice(0, 240)
@@ -232,8 +243,20 @@ export function notificationPayload(message: Message, badge?: number) {
 	};
 }
 
+/** Silent push, which APNs only accepts without an alert, sound or badge */
+export function readPayload(messageIds: string[]) {
+	return { aps: { 'content-available': 1 }, readMessageIds: messageIds };
+}
+
+export async function sendReadPush(device: PushDevice, messageIds: string[]): Promise<PushResult> {
+	return post(device, readPayload(messageIds), {
+		'apns-push-type': 'background',
+		'apns-priority': '5',
+		'apns-expiration': String(Math.floor((Date.now() + READ_PUSH_LIFETIME) / 1000))
+	});
+}
+
 export async function sendPush(job: PushJob): Promise<PushResult> {
-	const auth = await authorization();
 	const owner = one<{ user_id: string }>(
 		`SELECT s.user_id FROM push_devices d JOIN sessions s ON s.id=d.session_id JOIN push_jobs j ON j.device_id=d.id WHERE j.id=? AND d.id=? AND s.expires>?`,
 		job.id,
@@ -242,10 +265,23 @@ export async function sendPush(job: PushJob): Promise<PushResult> {
 	);
 	if (!owner) return { status: 200 };
 	const message: Message = JSON.parse(job.data);
-	const payload = JSON.stringify(notificationPayload(message, unreadInboxCount(owner.user_id)));
+	return post(job, notificationPayload(message, unreadInboxCount(owner.user_id)), {
+		'apns-push-type': 'alert',
+		'apns-priority': '10',
+		'apns-expiration': String(Math.floor(Date.now() / 1000) + 3600),
+		'apns-collapse-id': createHash('sha256').update(message.id).digest('hex')
+	});
+}
+
+async function post(
+	device: PushDevice,
+	payload: object,
+	headers: Record<string, string>
+): Promise<PushResult> {
+	const auth = await authorization();
 	return new Promise((resolve, reject) => {
 		const client = connect(
-			job.environment === 'production'
+			device.environment === 'production'
 				? 'https://api.push.apple.com'
 				: 'https://api.sandbox.push.apple.com'
 		);
@@ -263,13 +299,10 @@ export async function sendPush(job: PushJob): Promise<PushResult> {
 		});
 		const request = client.request({
 			':method': 'POST',
-			':path': `/3/device/${job.token}`,
+			':path': `/3/device/${device.token}`,
 			authorization: `bearer ${auth}`,
 			'apns-topic': process.env.APNS_TOPIC!,
-			'apns-push-type': 'alert',
-			'apns-priority': '10',
-			'apns-expiration': String(Math.floor(Date.now() / 1000) + 3600),
-			'apns-collapse-id': createHash('sha256').update(message.id).digest('hex')
+			...headers
 		});
 		let status = 0;
 		let body = '';
@@ -292,11 +325,89 @@ export async function sendPush(job: PushJob): Promise<PushResult> {
 				reject(new Error('Invalid APNs response'));
 			}
 		});
-		request.end(payload);
+		request.end(JSON.stringify(payload));
 	});
 }
 
-export async function deliverPushes(send: (job: PushJob) => Promise<PushResult> = sendPush) {
+/** Handles failures shared by alerts and read pushes, returning false when the device is gone */
+function recordFailure(device: PushDevice, result: PushResult, attempts: number) {
+	if (['BadDeviceToken', 'DeviceTokenNotForTopic', 'Unregistered'].includes(result.reason || '')) {
+		db.query('DELETE FROM push_devices WHERE id=? AND updated_at<=?').run(
+			device.device_id,
+			result.timestamp ?? device.updated_at
+		);
+		return false;
+	}
+	if (result.reason === 'ExpiredProviderToken') providerToken = undefined;
+	console.warn('APNs delivery failed', {
+		status: result.status,
+		reason: result.reason,
+		attempt: attempts + 1
+	});
+	return true;
+}
+function retryTime(attempts: number) {
+	return Date.now() + Math.min(300_000, 5000 * 2 ** Math.min(attempts, 6));
+}
+
+const READ_PUSH_LIFETIME = 86_400_000;
+const ALERT_LIFETIME = 30 * 86_400_000;
+// Keeps the payload under the 4 KB APNs limit
+const READ_PUSH_BYTES = 3500;
+
+/** Sends one silent push per device covering all its read messages, since iOS throttles silent pushes */
+async function deliverReadPushes(
+	send: (device: PushDevice, messageIds: string[]) => Promise<PushResult>
+) {
+	db.query('DELETE FROM push_alerts WHERE sent_at<? OR read_at<?').run(
+		Date.now() - ALERT_LIFETIME,
+		Date.now() - READ_PUSH_LIFETIME
+	);
+	const rows = all<PushDevice & { message_id: string; attempts: number }>(
+		`SELECT a.device_id,a.message_id,a.attempts,d.token,d.environment,d.updated_at FROM push_alerts a JOIN push_devices d ON d.id=a.device_id JOIN sessions s ON s.id=d.session_id WHERE a.read_at IS NOT NULL AND a.next_attempt<=? AND s.expires>? ORDER BY a.read_at`,
+		Date.now(),
+		Date.now()
+	);
+	for (const [deviceId, alerts] of Map.groupBy(rows, (row) => row.device_id)) {
+		const batch: typeof alerts = [];
+		let bytes = 0;
+		for (const alert of alerts) {
+			bytes += Buffer.byteLength(JSON.stringify(alert.message_id)) + 1;
+			if (batch.length && bytes > READ_PUSH_BYTES) break;
+			batch.push(alert);
+		}
+		const device = batch[0];
+		// Signing out during an earlier delivery revokes the rest
+		if (!one('SELECT id FROM push_devices WHERE id=?', deviceId)) continue;
+		let result: PushResult;
+		try {
+			result = await send(
+				device,
+				batch.map((alert) => alert.message_id)
+			);
+		} catch {
+			result = { status: 0, reason: 'TransportError' };
+		}
+		const retry = result.status !== 200 && recordFailure(device, result, device.attempts);
+		db.transaction(() => {
+			for (const { message_id, attempts } of batch)
+				if (retry)
+					db.query(
+						'UPDATE push_alerts SET attempts=attempts+1,next_attempt=? WHERE device_id=? AND message_id=?'
+					).run(retryTime(attempts), deviceId, message_id);
+				else
+					db.query('DELETE FROM push_alerts WHERE device_id=? AND message_id=?').run(
+						deviceId,
+						message_id
+					);
+		})();
+	}
+}
+
+export async function deliverPushes(
+	send: (job: PushJob) => Promise<PushResult> = sendPush,
+	sendRead: (device: PushDevice, messageIds: string[]) => Promise<PushResult> = sendReadPush
+) {
 	db.query('DELETE FROM push_jobs WHERE created_at<?').run(Date.now() - 3600_000);
 	const jobs = all<PushJob>(
 		`SELECT j.*,d.token,d.environment,d.updated_at,m.data FROM push_jobs j JOIN push_devices d ON d.id=j.device_id JOIN sessions s ON s.id=d.session_id JOIN messages m ON m.id=j.message_id WHERE j.next_attempt<=? AND s.expires>? LIMIT 50`,
@@ -320,34 +431,27 @@ export async function deliverPushes(send: (job: PushJob) => Promise<PushResult> 
 			db.query('DELETE FROM push_jobs WHERE id=?').run(job.id);
 			continue;
 		}
+		// Recorded before sending, so a read during delivery or an ambiguous failure still removes the alert
+		db.query('INSERT OR IGNORE INTO push_alerts (device_id,message_id,sent_at) VALUES (?,?,?)').run(
+			job.device_id,
+			job.message_id,
+			Date.now()
+		);
 		let result: PushResult;
 		try {
 			result = await send(job);
 		} catch {
 			result = { status: 0, reason: 'TransportError' };
 		}
-		if (result.status === 200) db.query('DELETE FROM push_jobs WHERE id=?').run(job.id);
-		else if (
-			['BadDeviceToken', 'DeviceTokenNotForTopic', 'Unregistered'].includes(result.reason || '')
-		) {
-			db.query('DELETE FROM push_devices WHERE id=? AND updated_at<=?').run(
-				job.device_id,
-				result.timestamp ?? job.updated_at
-			);
+		if (result.status === 200 || !recordFailure(job, result, job.attempts))
 			db.query('DELETE FROM push_jobs WHERE id=?').run(job.id);
-		} else {
-			if (result.reason === 'ExpiredProviderToken') providerToken = undefined;
-			console.warn('APNs delivery failed', {
-				status: result.status,
-				reason: result.reason,
-				attempt: job.attempts + 1
-			});
+		else
 			db.query('UPDATE push_jobs SET attempts=attempts+1,next_attempt=? WHERE id=?').run(
-				Date.now() + Math.min(300_000, 5000 * 2 ** Math.min(job.attempts, 6)),
+				retryTime(job.attempts),
 				job.id
 			);
-		}
 	}
+	await deliverReadPushes(sendRead);
 }
 
 export function startPushWorker() {
