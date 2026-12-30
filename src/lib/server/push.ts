@@ -158,7 +158,7 @@ export function queueInboxPushes(
 	);
 }
 
-/** Asks every device that was alerted about these messages to remove the alert, now that they are read */
+/** Asks every device that was alerted about these messages to remove the alert, now that they are read or moved */
 export function queueReadPushes(messageIds: string[]) {
 	const query = db.query('UPDATE push_alerts SET read_at=? WHERE message_id=? AND read_at IS NULL');
 	for (const id of messageIds) query.run(Date.now(), id);
@@ -355,7 +355,10 @@ const ALERT_LIFETIME = 30 * 86_400_000;
 // Keeps the payload under the 4 KB APNs limit
 const READ_PUSH_BYTES = 3500;
 
-/** Sends one silent push per device covering all its read messages, since iOS throttles silent pushes */
+/**
+ * Sends one silent push per device covering all its read messages, since iOS throttles silent pushes
+ * Bulk moves reach the provider one by one, so pushes wait for the user's queue instead of being split across it
+ */
 async function deliverReadPushes(
 	send: (device: PushDevice, messageIds: string[]) => Promise<PushResult>
 ) {
@@ -364,7 +367,7 @@ async function deliverReadPushes(
 		Date.now() - READ_PUSH_LIFETIME
 	);
 	const rows = all<PushDevice & { message_id: string; attempts: number }>(
-		`SELECT a.device_id,a.message_id,a.attempts,d.token,d.environment,d.updated_at FROM push_alerts a JOIN push_devices d ON d.id=a.device_id JOIN sessions s ON s.id=d.session_id WHERE a.read_at IS NOT NULL AND a.next_attempt<=? AND s.expires>? ORDER BY a.read_at`,
+		`SELECT a.device_id,a.message_id,a.attempts,d.token,d.environment,d.updated_at FROM push_alerts a JOIN push_devices d ON d.id=a.device_id JOIN sessions s ON s.id=d.session_id WHERE a.read_at IS NOT NULL AND a.next_attempt<=? AND s.expires>? AND NOT EXISTS (SELECT 1 FROM pending_moves p WHERE p.user_id=s.user_id) ORDER BY a.read_at`,
 		Date.now(),
 		Date.now()
 	);

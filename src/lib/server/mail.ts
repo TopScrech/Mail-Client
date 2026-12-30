@@ -958,7 +958,8 @@ export async function updateMessage(
 				userId
 			);
 			const current: Message = latest ? JSON.parse(latest.data) : mail;
-			if (change.read) queueReadPushes([id]);
+			// Trashing or archiving handles the message too, and the alert knows it by the ID it had before the move
+			if (change.read || (target && target !== mail.path)) queueReadPushes([id]);
 			if (target && target !== mail.path) {
 				if (change.folder === 'inbox') silenceMovedInboxMessage(mail, moved);
 				db.query('DELETE FROM messages WHERE id=? AND user_id=?').run(id, userId);

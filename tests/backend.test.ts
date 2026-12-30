@@ -1151,6 +1151,72 @@ describe('Message move reconciliation', () => {
 		expect(snapshot('alice').messages[0].id).toBe('account-alice:Trash:1:42');
 		expect(folders()).toEqual(['trash']);
 	});
+	for (const failure of [false, true]) {
+		test(`trashing unread alerted mail dismisses its alerts only after the provider move: failure=${failure}`, async () => {
+			const restore = await mockMove(failure);
+			const { updateMessage } = await import('../src/lib/server/mail');
+			db.query('INSERT INTO push_devices VALUES (?,?,?,?,?)').run(
+				'device',
+				'session-alice',
+				'ab'.repeat(32),
+				'production',
+				Date.now()
+			);
+			for (const id of ['moving', 'untouched'])
+				db.query('INSERT INTO push_alerts (device_id,message_id,sent_at) VALUES (?,?,?)').run(
+					'device',
+					id,
+					Date.now()
+				);
+			try {
+				await updateMessage('alice', 'moving', { folder: 'trash' }).catch(() => {});
+			} finally {
+				restore();
+			}
+			expect(
+				db.query('SELECT message_id FROM push_alerts WHERE read_at IS NOT NULL').all()
+			).toEqual(failure ? [] : [{ message_id: 'moving' }]);
+		});
+	}
+	test('a bulk move dismisses its alerts with one push after the whole batch finishes', async () => {
+		const { deliverPushes } = await import('../src/lib/server/push');
+		const { processPendingMoves } = await import('../src/lib/server/mail');
+		const sent: string[][] = [];
+		const deliver = () =>
+			deliverPushes(undefined, async (_, ids) => {
+				sent.push(ids);
+				return { status: 200 };
+			});
+		// The push worker runs between the provider moves
+		const restore = await mockMove(false, true, async (uid) => {
+			await deliver();
+			return { uidValidity: 2n, uidMap: new Map([[uid, uid + 100]]) };
+		});
+		const original = snapshot('alice').messages[0];
+		const ids = ['bulk-1', 'bulk-2', 'bulk-3'];
+		alerted(ids[0]);
+		ids.forEach((id, index) => {
+			db.query('INSERT INTO messages VALUES (?,?,?,?)').run(
+				id,
+				'alice',
+				'account-alice',
+				JSON.stringify({ ...original, id, uid: 20 + index, read: false })
+			);
+			db.query(
+				'INSERT OR IGNORE INTO push_alerts (device_id,message_id,sent_at) VALUES (?,?,?)'
+			).run('alerted-device', id, Date.now());
+		});
+		try {
+			const response = await PATCH(event('messages/bulk', 'PATCH', { ids, folder: 'trash' }));
+			expect(response.status).toBe(202);
+			await processPendingMoves('alice');
+			expect(sent).toEqual([]);
+			await deliver();
+			expect(sent.map((batch) => batch.toSorted())).toEqual([ids]);
+		} finally {
+			restore();
+		}
+	});
 	test('users cannot queue moves for another user’s messages', async () => {
 		const restore = await mockMove();
 		try {

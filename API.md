@@ -156,13 +156,13 @@ Alerts also include `aps.mutable-content: 1` and a `sender` object with `name`, 
 Avatar lookup runs on the device with no persistent notification image cache and falls back to sender initials when artwork is unavailable
 The native app registers a destructive Delete action for that category and sends `PATCH /api/v1/messages` with `{"id":"<messageId>","folder":"trash"}` without marking the message read
 
-When an alerted message becomes read, on any device or in another mail app, every device that was alerted receives a silent background push so the app can remove its notification
+When an alerted message becomes read, on any device or in another mail app, or is moved out of the inbox through this API, every device that was alerted receives a silent background push so the app can remove its notification
 
 ```json
 { "aps": { "content-available": 1 }, "readMessageIds": ["<messageId>"] }
 ```
 
-IDs are batched per device, and undelivered read pushes expire after one day
+IDs are batched per device once the user's queued moves have finished, and undelivered read pushes expire after one day
 
 Authenticated `PUT /api/v1/push/devices` registers or refreshes an APNs installation
 
